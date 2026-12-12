@@ -210,33 +210,54 @@ static bool signIn(void) {
 
 // ---------------------------------------------------------------- install
 
-typedef struct { Handle cia; u64 written, total; int lastPct; Result rc; } Sink;
+// What comes down is gathered into a page-aligned buffer and handed to the 3DS a quarter of a megabyte at a time, as FBI does
+// (the install handle wouldn't take curl's small pieces straight from its own buffers: E0E083F2)
+#define CHUNK (256 * 1024)
+typedef struct { Handle cia; u64 written, total; int lastPct; Result rc; u8* buf; u32 fill; } Sink;
+
+static void progress(Sink* k) {
+    const u64 have = k->written + k->fill;
+    const int pct = k->total ? (int)(have * 100 / k->total) : 0;
+    if (pct == k->lastPct) return;
+    k->lastPct = pct;
+    consoleSelect(&bottom);
+    char bar[33];
+    for (int i = 0; i < 32; ++i) bar[i] = i < pct * 32 / 100 ? '#' : '-';
+    bar[32] = 0;
+    printf("\x1b[6;1H [%s] %3d%%\n\n %llu of %llu MB    ", bar, pct, have >> 20, k->total >> 20);
+    consoleSelect(&top);
+    gfxFlushBuffers();
+}
+
+static bool flushSink(Sink* k) {
+    if (!k->fill) return true;
+    u32 w = 0;
+    k->rc = FSFILE_Write(k->cia, &w, k->written, k->buf, k->fill, 0);
+    if (R_FAILED(k->rc)) return false;
+    k->written += k->fill;
+    k->fill = 0;
+    return true;
+}
 
 static size_t toCia(char* p, size_t size, size_t n, void* user) {
     Sink* k = user;
-    const size_t len = size * n;
-    u32 w = 0;
-    k->rc = FSFILE_Write(k->cia, &w, k->written, p, len, 0);
-    if (R_FAILED(k->rc)) return 0;
-    k->written += len;
-    const int pct = k->total ? (int)(k->written * 100 / k->total) : 0;
-    if (pct != k->lastPct) {
-        k->lastPct = pct;
-        consoleSelect(&bottom);
-        char bar[33];
-        for (int i = 0; i < 32; ++i) bar[i] = i < pct * 32 / 100 ? '#' : '-';
-        bar[32] = 0;
-        printf("\x1b[6;1H [%s] %3d%%\n\n %llu of %llu MB    ", bar, pct, k->written >> 20, k->total >> 20);
-        consoleSelect(&top);
-        gfxFlushBuffers();
+    size_t len = size * n, done = 0;
+    while (done < len) {
+        const size_t take = len - done < CHUNK - k->fill ? len - done : CHUNK - k->fill;
+        memcpy(k->buf + k->fill, p + done, take);
+        k->fill += take;
+        done += take;
+        if (k->fill == CHUNK && !flushSink(k)) return 0;
     }
+    progress(k);
     return len;
 }
 
 static Result installFrom(const char* url, u64 total) {
-    Sink k = {0, 0, total, -1, 0};
+    Sink k = {0, 0, total, -1, 0, memalign(0x1000, CHUNK), 0};
+    if (!k.buf) { status("\x1b[31mOut of memory.\x1b[0m\n"); return -1; }
     Result rc = AM_StartCiaInstall(MEDIATYPE_SD, &k.cia);
-    if (R_FAILED(rc)) { status("\x1b[31mCouldn't start the install (%08lX).\x1b[0m\n", rc); return rc; }
+    if (R_FAILED(rc)) { status("\x1b[31mCouldn't start the install (%08lX).\x1b[0m\n", rc); free(k.buf); return rc; }
     struct curl_slist* headers = NULL;
     CURL* c = easy(url, &headers, "application/octet-stream", false); // (the link is signed: no token)
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, toCia);
@@ -246,7 +267,9 @@ static Result installFrom(const char* url, u64 total) {
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_cleanup(c);
     curl_slist_free_all(headers);
-    if (cc != CURLE_OK || code != 200 || (total && k.written != total)) {
+    if (cc == CURLE_OK && code == 200) flushSink(&k); // (the last piece)
+    free(k.buf);
+    if (cc != CURLE_OK || code != 200 || R_FAILED(k.rc) || (total && k.written != total)) {
         AM_CancelCIAInstall(k.cia);
         if (R_FAILED(k.rc)) status("\x1b[31mThe 3DS wouldn't take the file (%08lX) at %llu MB.\x1b[0m\n", k.rc, k.written >> 20);
         else status("\x1b[31mThe download stopped (%s, HTTP %ld, %llu of %llu MB).\x1b[0m\n", curl_easy_strerror(cc), code, k.written >> 20, total >> 20);
