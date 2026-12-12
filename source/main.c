@@ -37,13 +37,14 @@ static void status(const char* fmt, ...) {
 
 static void clearTop(void) { consoleSelect(&top); consoleClear(); printf("\x1b[1;1H\x1b[36mGTNH 3DS Installer\x1b[0m\n\n"); }
 
-static void controls(const char* text) { consoleSelect(&bottom); consoleClear(); printf("\x1b[2;1H%s", text); consoleSelect(&top); }
+static void controls(const char* text) { consoleSelect(&bottom); consoleClear(); printf("\x1b[2;1H%s", text); consoleSelect(&top); gfxFlushBuffers(); }
 
 static u32 waitKey(u32 mask) {
     while (aptMainLoop()) {
         hidScanInput();
         const u32 k = hidKeysDown() & mask;
         if (k) return k;
+        gfxFlushBuffers(); // (what the consoles drew, out of the CPU's cache and onto the screens)
         gspWaitForVBlank();
     }
     return KEY_START;
@@ -227,6 +228,7 @@ static size_t toCia(char* p, size_t size, size_t n, void* user) {
         bar[32] = 0;
         printf("\x1b[6;1H [%s] %3d%%\n\n %llu of %llu MB    ", bar, pct, k->written >> 20, k->total >> 20);
         consoleSelect(&top);
+        gfxFlushBuffers();
     }
     return len;
 }
@@ -246,8 +248,9 @@ static Result installFrom(const char* url, u64 total) {
     curl_slist_free_all(headers);
     if (cc != CURLE_OK || code != 200 || (total && k.written != total)) {
         AM_CancelCIAInstall(k.cia);
-        status("\x1b[31mThe download stopped (%s, HTTP %ld, %llu of %llu MB).\x1b[0m\n", curl_easy_strerror(cc), code, k.written >> 20, total >> 20);
-        return -1;
+        if (R_FAILED(k.rc)) status("\x1b[31mThe 3DS wouldn't take the file (%08lX) at %llu MB.\x1b[0m\n", k.rc, k.written >> 20);
+        else status("\x1b[31mThe download stopped (%s, HTTP %ld, %llu of %llu MB).\x1b[0m\n", curl_easy_strerror(cc), code, k.written >> 20, total >> 20);
+        return R_FAILED(k.rc) && k.written == 0 ? k.rc : -1;
     }
     rc = AM_FinishCiaInstall(k.cia);
     if (R_FAILED(rc)) status("\x1b[31mThe install didn't finish (%08lX).\x1b[0m\n", rc);
@@ -292,7 +295,15 @@ static Result install(const Build* b) {
     char location[1024];
     strcpy(location, r.location);
     freeReply(&r);
-    return installFrom(location, b->size); // (the link is signed: it goes without the token)
+    rc = installFrom(location, b->size); // (the link is signed: it goes without the token)
+    if (rc != -1 && R_FAILED(rc)) { // refused from the first byte: the copy already there in the way. It goes (the game keeps its worlds on the SD card, not with it), and again
+        status("Taking the old copy off first...\n");
+        AM_DeleteTitle(MEDIATYPE_SD, GAME_TITLE_ID);
+        rc = request(url, NULL, "application/octet-stream", true, &r); // (a fresh link: they don't last)
+        if (R_SUCCEEDED(rc) && r.location[0]) { strcpy(location, r.location); freeReply(&r); return installFrom(location, b->size); }
+        freeReply(&r);
+    }
+    return rc;
 }
 
 static void launchGame(void) {
