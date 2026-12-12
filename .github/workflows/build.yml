@@ -14,7 +14,7 @@ jobs:
       - name: Compile (devkitARM)
         run: |
           for i in 1 2 3 4 5; do docker pull -q devkitpro/devkitarm:latest && break; sleep 20; done
-          docker run --rm -v "$PWD":/src -w /src devkitpro/devkitarm:latest make
+          docker run --rm -v "$PWD":/src -w /src devkitpro/devkitarm:latest bash -c "(ls /opt/devkitpro/portlibs/3ds/lib/libcurl.a || dkp-pacman -Sy --noconfirm 3ds-curl 3ds-mbedtls 3ds-zlib) && make"
           ls -la gtnh3ds-installer.3dsx gtnh3ds-installer.elf
       - name: Tools (makerom, bannertool)
         run: |

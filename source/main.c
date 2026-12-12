@@ -4,6 +4,8 @@
 // on their phone and taps Authorize. The token GitHub gives back is kept on the SD card (sdmc:/3ds/gtnh3ds-installer/token.txt)
 // and never leaves the 3DS. After that: open, A to install the newest build, A again to play.
 #include <3ds.h>
+#include <curl/curl.h>
+#include <malloc.h>
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -31,8 +33,6 @@ static void status(const char* fmt, ...) {
     vprintf(fmt, a);
     va_end(a);
     gfxFlushBuffers();
-    gfxSwapBuffers();
-    gspWaitForVBlank();
 }
 
 static void clearTop(void) { consoleSelect(&top); consoleClear(); printf("\x1b[1;1H\x1b[36mGTNH 3DS Installer\x1b[0m\n\n"); }
@@ -87,48 +87,58 @@ typedef struct { char* data; u32 size; u32 status; char location[1024]; } Reply;
 
 static void freeReply(Reply* r) { free(r->data); r->data = NULL; r->size = 0; }
 
+// (the 3DS's own SSL can't talk to GitHub's servers any more, so this goes through curl and mbedTLS)
+static size_t keep(char* p, size_t size, size_t n, void* user) {
+    Reply* r = user;
+    const size_t len = size * n;
+    char* grown = realloc(r->data, r->size + len + 1);
+    if (!grown) return 0;
+    r->data = grown;
+    memcpy(r->data + r->size, p, len);
+    r->size += len;
+    r->data[r->size] = 0;
+    return len;
+}
+
+static CURL* easy(const char* url, struct curl_slist** headers, const char* accept, bool auth) {
+    CURL* c = curl_easy_init();
+    curl_easy_setopt(c, CURLOPT_URL, url);
+    curl_easy_setopt(c, CURLOPT_USERAGENT, USER_AGENT);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 20L);
+    curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 128 * 1024L);
+    char h[300];
+    snprintf(h, sizeof h, "Accept: %s", accept);
+    *headers = curl_slist_append(NULL, h);
+    if (auth) {
+        snprintf(h, sizeof h, "Authorization: Bearer %s", token);
+        *headers = curl_slist_append(*headers, h);
+        *headers = curl_slist_append(*headers, "X-GitHub-Api-Version: 2022-11-28");
+    }
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, *headers);
+    return c;
+}
+
 // One request (no redirects followed). body: form data for a POST, or NULL for a GET.
 static Result request(const char* url, const char* body, const char* accept, bool auth, Reply* out) {
     memset(out, 0, sizeof *out);
-    httpcContext c;
-    Result rc = httpcOpenContext(&c, body ? HTTPC_METHOD_POST : HTTPC_METHOD_GET, url, 0);
-    if (R_FAILED(rc)) return rc;
-    httpcSetSSLOpt(&c, SSLCOPT_DisableVerify);
-    httpcSetKeepAlive(&c, HTTPC_KEEPALIVE_ENABLED);
-    httpcAddRequestHeaderField(&c, "User-Agent", USER_AGENT);
-    httpcAddRequestHeaderField(&c, "Accept", accept);
-    if (auth) {
-        char h[300];
-        snprintf(h, sizeof h, "Bearer %s", token);
-        httpcAddRequestHeaderField(&c, "Authorization", h);
-        httpcAddRequestHeaderField(&c, "X-GitHub-Api-Version", "2022-11-28");
-    }
-    if (body) {
-        httpcAddRequestHeaderField(&c, "Content-Type", "application/x-www-form-urlencoded");
-        httpcAddPostDataRaw(&c, (const u32*)body, strlen(body));
-    }
-    rc = httpcBeginRequest(&c);
-    if (R_SUCCEEDED(rc)) rc = httpcGetResponseStatusCode(&c, &out->status);
-    if (R_SUCCEEDED(rc) && out->status >= 300 && out->status < 400) httpcGetResponseHeader(&c, "Location", out->location, sizeof out->location - 1);
-    if (R_SUCCEEDED(rc)) {
-        u32 cap = 4096, got = 0;
-        out->data = malloc(cap + 1);
-        for (;;) {
-            u32 n = 0;
-            const Result d = httpcDownloadData(&c, (u8*)out->data + got, cap - got, &n);
-            got += n;
-            if (d == (Result)HTTPC_RESULTCODE_DOWNLOADPENDING) {
-                if (got == cap) { cap *= 2; out->data = realloc(out->data, cap + 1); }
-                continue;
-            }
-            if (R_FAILED(d)) rc = d;
-            break;
-        }
-        out->size = got;
-        out->data[got] = 0;
-    }
-    httpcCloseContext(&c);
-    return rc;
+    out->data = calloc(1, 1);
+    struct curl_slist* headers = NULL;
+    CURL* c = easy(url, &headers, accept, auth);
+    if (body) curl_easy_setopt(c, CURLOPT_POSTFIELDS, body);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, keep);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, out);
+    const CURLcode rc = curl_easy_perform(c);
+    long code = 0;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+    out->status = (u32)code;
+    char* loc = NULL;
+    if (curl_easy_getinfo(c, CURLINFO_REDIRECT_URL, &loc) == CURLE_OK && loc) snprintf(out->location, sizeof out->location, "%s", loc);
+    curl_easy_cleanup(c);
+    curl_slist_free_all(headers);
+    return rc == CURLE_OK ? 0 : (Result)(0xC0000000u | rc);
 }
 
 // ---------------------------------------------------------------- the token
@@ -199,62 +209,47 @@ static bool signIn(void) {
 
 // ---------------------------------------------------------------- install
 
+typedef struct { Handle cia; u64 written, total; int lastPct; Result rc; } Sink;
+
+static size_t toCia(char* p, size_t size, size_t n, void* user) {
+    Sink* k = user;
+    const size_t len = size * n;
+    u32 w = 0;
+    k->rc = FSFILE_Write(k->cia, &w, k->written, p, len, 0);
+    if (R_FAILED(k->rc)) return 0;
+    k->written += len;
+    const int pct = k->total ? (int)(k->written * 100 / k->total) : 0;
+    if (pct != k->lastPct) {
+        k->lastPct = pct;
+        consoleSelect(&bottom);
+        char bar[33];
+        for (int i = 0; i < 32; ++i) bar[i] = i < pct * 32 / 100 ? '#' : '-';
+        bar[32] = 0;
+        printf("\x1b[6;1H [%s] %3d%%\n\n %llu of %llu MB    ", bar, pct, k->written >> 20, k->total >> 20);
+        consoleSelect(&top);
+    }
+    return len;
+}
+
 static Result installFrom(const char* url, u64 total) {
-    httpcContext c;
-    Result rc = httpcOpenContext(&c, HTTPC_METHOD_GET, url, 0);
-    if (R_FAILED(rc)) return rc;
-    httpcSetSSLOpt(&c, SSLCOPT_DisableVerify);
-    httpcSetKeepAlive(&c, HTTPC_KEEPALIVE_ENABLED);
-    httpcAddRequestHeaderField(&c, "User-Agent", USER_AGENT);
-    rc = httpcBeginRequest(&c);
-    u32 code = 0;
-    if (R_SUCCEEDED(rc)) rc = httpcGetResponseStatusCode(&c, &code);
-    if (R_SUCCEEDED(rc) && code != 200) { status("\x1b[31mDownload failed: HTTP %lu\x1b[0m\n", code); httpcCloseContext(&c); return -1; }
-    u32 dl = 0, size = 0;
-    httpcGetDownloadSizeState(&c, &dl, &size);
-    if (size) total = size;
-
-    Handle cia;
-    if (R_SUCCEEDED(rc)) rc = AM_StartCiaInstall(MEDIATYPE_SD, &cia);
-    if (R_FAILED(rc)) { status("\x1b[31mCouldn't start the install (%08lX).\x1b[0m\n", rc); httpcCloseContext(&c); return rc; }
-
-    const u32 CHUNK = 256 * 1024;
-    u8* buf = malloc(CHUNK);
-    u64 written = 0;
-    int lastPct = -1;
-    for (;;) {
-        u32 n = 0;
-        const Result d = httpcDownloadData(&c, buf, CHUNK, &n);
-        if (n) {
-            u32 w = 0;
-            rc = FSFILE_Write(cia, &w, written, buf, n, 0);
-            if (R_FAILED(rc)) break;
-            written += n;
-        }
-        const int pct = total ? (int)(written * 100 / total) : 0;
-        if (pct != lastPct) {
-            lastPct = pct;
-            consoleSelect(&bottom);
-            printf("\x1b[6;1H");
-            char bar[33];
-            for (int i = 0; i < 32; ++i) bar[i] = i < pct * 32 / 100 ? '#' : '-';
-            bar[32] = 0;
-            printf(" [%s] %3d%%\n\n %llu of %llu MB    ", bar, pct, written >> 20, total >> 20);
-            gfxFlushBuffers();
-            gfxSwapBuffers();
-        }
-        if (d == (Result)HTTPC_RESULTCODE_DOWNLOADPENDING) continue;
-        if (R_FAILED(d)) rc = d;
-        break;
+    Sink k = {0, 0, total, -1, 0};
+    Result rc = AM_StartCiaInstall(MEDIATYPE_SD, &k.cia);
+    if (R_FAILED(rc)) { status("\x1b[31mCouldn't start the install (%08lX).\x1b[0m\n", rc); return rc; }
+    struct curl_slist* headers = NULL;
+    CURL* c = easy(url, &headers, "application/octet-stream", false); // (the link is signed: no token)
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, toCia);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &k);
+    const CURLcode cc = curl_easy_perform(c);
+    long code = 0;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+    curl_easy_cleanup(c);
+    curl_slist_free_all(headers);
+    if (cc != CURLE_OK || code != 200 || (total && k.written != total)) {
+        AM_CancelCIAInstall(k.cia);
+        status("\x1b[31mThe download stopped (%s, HTTP %ld, %llu of %llu MB).\x1b[0m\n", curl_easy_strerror(cc), code, k.written >> 20, total >> 20);
+        return -1;
     }
-    free(buf);
-    httpcCloseContext(&c);
-    if (R_FAILED(rc) || (total && written != total)) {
-        AM_CancelCIAInstall(cia);
-        status("\x1b[31mThe download stopped (%08lX, %llu of %llu bytes).\x1b[0m\n", rc, written, total);
-        return R_FAILED(rc) ? rc : -1;
-    }
-    rc = AM_FinishCiaInstall(cia);
+    rc = AM_FinishCiaInstall(k.cia);
     if (R_FAILED(rc)) status("\x1b[31mThe install didn't finish (%08lX).\x1b[0m\n", rc);
     return rc;
 }
@@ -312,7 +307,11 @@ int main(void) {
     gfxInitDefault();
     consoleInit(GFX_TOP, &top);
     consoleInit(GFX_BOTTOM, &bottom);
-    httpcInit(0x1000);
+    gfxSetDoubleBuffering(GFX_TOP, false); // (the consoles draw straight into what's shown)
+    gfxSetDoubleBuffering(GFX_BOTTOM, false);
+    u32* socBuf = memalign(0x1000, 0x100000);
+    socInit(socBuf, 0x100000);
+    curl_global_init(CURL_GLOBAL_ALL);
     amInit();
     acInit();
 
@@ -373,7 +372,9 @@ int main(void) {
 
     acExit();
     amExit();
-    httpcExit();
+    curl_global_cleanup();
+    socExit();
+    free(socBuf);
     gfxExit();
     return 0;
 }
