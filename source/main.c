@@ -238,11 +238,16 @@ static size_t toFile(char* p, size_t size, size_t n, void* user) {
     return len;
 }
 
+static bool keepOnly = false; // X on the main screen: just put the .cia on the SD card, for FBI to install
+#define KEEP_FILE "sdmc:/cias/gtnh3ds.cia"
+
 static Result installFrom(const char* url, u64 total) {
     mkdir("sdmc:/3ds", 0777);
     mkdir(DIR, 0777);
+    mkdir("sdmc:/cias", 0777);
+    const char* file = keepOnly ? KEEP_FILE : CIA_FILE;
     // ---- down
-    Sink k = {fopen(CIA_FILE, "wb"), 0, total, -1, "Downloading"};
+    Sink k = {fopen(file, "wb"), 0, total, -1, "Downloading"};
     if (!k.f) { status("\x1b[31mCan't write to the SD card.\x1b[0m\n"); return -1; }
     setvbuf(k.f, NULL, _IOFBF, 256 * 1024);
     struct curl_slist* headers = NULL;
@@ -257,10 +262,11 @@ static Result installFrom(const char* url, u64 total) {
     fclose(k.f);
     if (cc != CURLE_OK || code != 200 || (total && k.done != total)) {
         status("\x1b[31mThe download stopped (%s, HTTP %ld, %llu of %llu MB).\x1b[0m\n", curl_easy_strerror(cc), code, k.done >> 20, total >> 20);
-        remove(CIA_FILE);
+        remove(file);
         return -1;
     }
     total = k.done;
+    if (keepOnly) { status("\nSaved to \x1b[33m%s\x1b[0m\nIn FBI: SD > cias > gtnh3ds.cia > Install CIA.\n", KEEP_FILE); return 0; }
     // ---- in
     FILE* f = fopen(CIA_FILE, "rb");
     u8* buf = memalign(0x1000, CHUNK);
@@ -395,13 +401,17 @@ int main(void) {
         printf("Published:    %.10s %.5s UTC\n", b.date, b.date[0] ? b.date + 11 : "");
         printf("Size:         %llu MB\n\n", b.size >> 20);
         printf("%.700s\n", b.notes);
-        controls("A: install    Y: play without installing\nSELECT: sign out    START: quit");
-        const u32 k = waitKey(KEY_A | KEY_Y | KEY_START | KEY_SELECT);
+        controls("A: install    X: just download (for FBI)\nY: play without installing\nSELECT: sign out    START: quit");
+        const u32 k = waitKey(KEY_A | KEY_X | KEY_Y | KEY_START | KEY_SELECT);
+        keepOnly = (k & KEY_X) != 0;
         if (k & KEY_START) break;
         if (k & KEY_SELECT) { forgetToken(); continue; }
         if (k & KEY_Y) { jump = true; break; }
         const Result rc = install(&b);
-        if (R_SUCCEEDED(rc)) {
+        if (R_SUCCEEDED(rc) && keepOnly) {
+            controls("B: back    START: quit");
+            if (waitKey(KEY_B | KEY_START) & KEY_START) break;
+        } else if (R_SUCCEEDED(rc)) {
             status("\n\x1b[32mInstalled!\x1b[0m\n");
             controls("A: play now    B: back    START: quit");
             const u32 k2 = waitKey(KEY_A | KEY_B | KEY_START);
