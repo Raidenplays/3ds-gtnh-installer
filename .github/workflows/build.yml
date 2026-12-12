@@ -1,0 +1,45 @@
+name: Build the installer
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile (devkitARM)
+        run: |
+          for i in 1 2 3 4 5; do docker pull -q devkitpro/devkitarm:latest && break; sleep 20; done
+          docker run --rm -v "$PWD":/src -w /src devkitpro/devkitarm:latest make
+          ls -la gtnh3ds-installer.3dsx gtnh3ds-installer.elf
+      - name: Tools (makerom, bannertool)
+        run: |
+          mkdir -p /tmp/ctr && cd /tmp/ctr
+          url=$(curl -fsSL --retry 10 --retry-all-errors -H "Authorization: Bearer ${{ github.token }}" https://api.github.com/repos/3DSGuy/Project_CTR/releases \
+                | jq -r '[.[] | .assets[] | select(.name | test("makerom.*(ubuntu|linux).*x86_64.*zip"))][0].browser_download_url')
+          curl -fsSL --retry 10 --retry-all-errors "$url" -o makerom.zip && unzip -o -q makerom.zip -d mr
+          url=$(curl -fsSL --retry 10 --retry-all-errors -H "Authorization: Bearer ${{ github.token }}" https://api.github.com/repos/Epicpkmn11/bannertool/releases/latest \
+                | jq -r '.assets[] | select(.name | test("zip$")) | .browser_download_url' | head -n1)
+          curl -fsSL --retry 10 --retry-all-errors "$url" -o bannertool.zip && unzip -o -q bannertool.zip -d bt
+          sudo cp "$(find mr -type f -name makerom | head -n1)" /usr/local/bin/makerom
+          sudo cp "$(find bt -type f -path '*linux*x86_64*' -name bannertool | head -n1)" /usr/local/bin/bannertool
+          sudo chmod +x /usr/local/bin/makerom /usr/local/bin/bannertool
+      - name: Make the .cia
+        run: |
+          mkdir -p build
+          bannertool makebanner -i meta/banner.png -a meta/audio.wav -o build/banner.bnr
+          bannertool makesmdh -s "GTNH 3DS Installer" -l "Installs the newest GTNH 3DS build" -p "Raiden Brundin" -i meta/icon.png -o build/icon.icn
+          makerom -f cia -o gtnh3ds-installer.cia -elf gtnh3ds-installer.elf -rsf meta/installer.rsf -icon build/icon.icn -banner build/banner.bnr -target t -exefslogo
+          ls -la gtnh3ds-installer.cia
+      - name: Publish as the "latest" release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --cleanup-tag -y -R "$GITHUB_REPOSITORY" || true
+          sleep 5
+          gh release create latest gtnh3ds-installer.cia gtnh3ds-installer.3dsx -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "GTNH 3DS Installer" --notes "Install gtnh3ds-installer.cia with FBI (Remote Install), or run the .3dsx from the Homebrew Launcher."
