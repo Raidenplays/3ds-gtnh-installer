@@ -30,10 +30,10 @@ jobs:
           sudo chmod +x /usr/local/bin/makerom /usr/local/bin/bannertool
       - name: Make the .cia
         run: |
-          mkdir -p build
-          bannertool makebanner -i meta/banner.png -a meta/audio.wav -o build/banner.bnr
-          bannertool makesmdh -s "GTNH 3DS Installer" -l "Installs the newest GTNH 3DS build" -p "Raiden Brundin" -i meta/icon.png -o build/icon.icn
-          makerom -f cia -o gtnh3ds-installer.cia -elf gtnh3ds-installer.elf -rsf meta/installer.rsf -icon build/icon.icn -banner build/banner.bnr -target t -exefslogo
+          mkdir -p out
+          bannertool makebanner -i meta/banner.png -a meta/audio.wav -o out/banner.bnr
+          bannertool makesmdh -s "GTNH 3DS Installer" -l "Installs the newest GTNH 3DS build" -p "Raiden Brundin" -i meta/icon.png -o out/icon.icn
+          makerom -f cia -o gtnh3ds-installer.cia -elf gtnh3ds-installer.elf -rsf meta/installer.rsf -icon out/icon.icn -banner out/banner.bnr -target t -exefslogo
           ls -la gtnh3ds-installer.cia
       - name: Publish as the "latest" release
         env:
