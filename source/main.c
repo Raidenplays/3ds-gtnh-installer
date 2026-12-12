@@ -271,6 +271,13 @@ static Result installFrom(const char* url, u64 total) {
     FILE* f = fopen(CIA_FILE, "rb");
     u8* buf = memalign(0x1000, CHUNK);
     Handle cia;
+    // The copy already there goes first, as FBI does: the 3DS can keep the old one over a build with the same version
+    // (the game keeps its worlds on the SD card, not with it, so nothing is lost)
+    if (f && buf) {
+        AM_TitleEntry had;
+        u64 tid = GAME_TITLE_ID;
+        if (R_SUCCEEDED(AM_GetTitleInfo(MEDIATYPE_SD, 1, &tid, &had))) { status("Taking the old copy off...\n"); AM_DeleteTitle(MEDIATYPE_SD, GAME_TITLE_ID); }
+    }
     Result rc = f && buf ? AM_StartCiaInstall(MEDIATYPE_SD, &cia) : -1;
     if (R_FAILED(rc)) { status("\x1b[31mCouldn't start the install (%08lX).\x1b[0m\n", rc); if (f) fclose(f); free(buf); remove(CIA_FILE); return rc; }
     Sink in = {NULL, 0, total, -1, "Installing"};
