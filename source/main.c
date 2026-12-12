@@ -345,6 +345,26 @@ static Result install(const Build* b) {
     return rc;
 }
 
+// L: the end of the game's own log (sdmc:/3ds/gtnh3ds/log.txt), to see how far it got
+static void showLog(void) {
+    clearTop();
+    FILE* f = fopen("sdmc:/3ds/gtnh3ds/log.txt", "rb");
+    if (!f) { printf("No game log yet (sdmc:/3ds/gtnh3ds/log.txt).\n"); controls("B: back"); waitKey(KEY_B); return; }
+    fseek(f, 0, SEEK_END);
+    const long size = ftell(f);
+    const long from = size > 1100 ? size - 1100 : 0;
+    fseek(f, from, SEEK_SET);
+    static char text[1200];
+    const size_t n = fread(text, 1, sizeof text - 1, f);
+    fclose(f);
+    text[n] = 0;
+    const char* start = text;
+    if (from > 0) { const char* nl = strchr(text, '\n'); if (nl) start = nl + 1; }
+    printf("\x1b[33mGame log (%ld bytes), last lines:\x1b[0m\n%s", size, start);
+    controls("B: back");
+    waitKey(KEY_B);
+}
+
 static void launchGame(void) {
     u8 param[0x300] = {0}, hmac[0x20] = {0};
     APT_PrepareToDoApplicationJump(0, GAME_TITLE_ID, MEDIATYPE_SD);
@@ -401,8 +421,9 @@ int main(void) {
         printf("Published:    %.10s %.5s UTC\n", b.date, b.date[0] ? b.date + 11 : "");
         printf("Size:         %llu MB\n\n", b.size >> 20);
         printf("%.700s\n", b.notes);
-        controls("A: install    X: just download (for FBI)\nY: play without installing\nSELECT: sign out    START: quit");
-        const u32 k = waitKey(KEY_A | KEY_X | KEY_Y | KEY_START | KEY_SELECT);
+        controls("A: install    X: just download (for FBI)\nY: play without installing\nL: the game's log\nSELECT: sign out    START: quit");
+        const u32 k = waitKey(KEY_A | KEY_X | KEY_Y | KEY_L | KEY_START | KEY_SELECT);
+        if (k & KEY_L) { showLog(); continue; }
         keepOnly = (k & KEY_X) != 0;
         if (k & KEY_START) break;
         if (k & KEY_SELECT) { forgetToken(); continue; }
